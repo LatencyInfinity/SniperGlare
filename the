@@ -1,0 +1,477 @@
+print("Sniper Glare - Loaded")
+
+
+--//========================================================
+--// SVD DRAGUNOV + M82 BARREL GLARE
+--// FULL VERSION - NO SNIPER SCOPE DETECTION
+--//
+--// DETECTION (STRICT):
+--// Workspace.Items.SVD Dragunov.Parts.Barrel
+--// Workspace.Items.M82 Barrett.Parts.Barrel
+--//
+--// - Existing and newly-added weapons are detected.
+--// - Handles Parts / Barrel being added after the weapon.
+--// - Smooth orange-to-white glare with fade in/out.
+--// - 30-stud perpendicular radius and line-of-sight check.
+--// - Fades out as the player approaches from 25 to 15 studs.
+--// - Glare only activates when Parts.Grip has a non-empty Held attribute.
+--// - No Sniper Scope detection and no tracking laser.
+--//========================================================
+
+-- SERVICES
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+local Items = workspace:WaitForChild("Items")
+
+-- SETTINGS
+
+local CHECK_INTERVAL = 0.025
+local RESCAN_INTERVAL = 0.5
+
+-- GLARE
+
+local GLARE_RADIUS = 30
+
+-- Fade glare as the player approaches the barrel.
+local NEAR_FADE_START_DISTANCE = 25 -- Begin fading inside this distance.
+local NEAR_FADE_END_DISTANCE = 15   -- Fully hidden at or inside this distance.
+
+local BASE_SIZE = 135
+local MAX_SIZE = 400
+
+local MIN_TRANSPARENCY = 0.10
+
+local FADE_IN_SPEED = 3.5
+local FADE_OUT_SPEED = 2.5
+
+local GLARE_IMAGE = "rbxassetid://87908599783495"
+
+local ORANGE_COLOR = Color3.fromRGB(255, 180, 75)
+local WHITE_COLOR = Color3.fromRGB(255, 255, 255)
+
+local GLOW_ORANGE = Color3.fromRGB(255, 155, 55)
+local GLOW_WHITE = Color3.fromRGB(220, 245, 255)
+
+-- STATE
+
+local running = true
+local trackedBarrels = {}
+
+-- CHARACTER DETECTION
+
+local function getMyCharacter()
+	local remotePlayers = workspace:FindFirstChild("RemotePlayers")
+
+	if remotePlayers then
+		local customCharacter = remotePlayers:FindFirstChild(LocalPlayer.Name)
+
+		if customCharacter then
+			return customCharacter
+		end
+	end
+
+	return LocalPlayer.Character
+end
+
+local function getMyRoot()
+	local character = getMyCharacter()
+
+	if not character then
+		return nil
+	end
+
+	local root = character:FindFirstChild("Root", true)
+
+	if root and root:IsA("BasePart") then
+		return root
+	end
+
+	local humanoidRoot = character:FindFirstChild("HumanoidRootPart", true)
+
+	if humanoidRoot and humanoidRoot:IsA("BasePart") then
+		return humanoidRoot
+	end
+
+	if character:IsA("Model") and character.PrimaryPart then
+		return character.PrimaryPart
+	end
+
+	return nil
+end
+
+-- STRICT WEAPON BARREL VALIDATION
+-- Only accepts: Items > (SVD Dragunov or M82 Barrett) > Parts > Barrel
+
+local SUPPORTED_WEAPONS = {
+	["SVD Dragunov"] = true,
+	["M82 Barrett"] = true
+}
+
+local function isValidWeaponBarrel(barrel)
+	if not barrel or not barrel:IsA("BasePart") then
+		return false
+	end
+
+	local parts = barrel.Parent
+	if not parts or parts.Name ~= "Parts" then
+		return false
+	end
+
+	local weapon = parts.Parent
+	if not weapon or not SUPPORTED_WEAPONS[weapon.Name] then
+		return false
+	end
+
+	return weapon.Parent == Items
+end
+
+-- HELD ATTRIBUTE CHECK
+-- Glare is allowed only when the weapon's Parts.Grip has a non-empty
+-- "Held" attribute. Missing, nil, empty, or whitespace-only values disable it.
+-- This is checked continuously, so attribute changes take effect immediately.
+local function hasNonEmptyHeldAttribute(weapon)
+	if not weapon or not SUPPORTED_WEAPONS[weapon.Name] then
+		return false
+	end
+
+	local parts = weapon:FindFirstChild("Parts")
+	local grip = parts and parts:FindFirstChild("Grip")
+
+	if not grip or not grip:IsA("BasePart") then
+		return false
+	end
+
+	local heldValue = grip:GetAttribute("Held")
+	if heldValue == nil then
+		return false
+	end
+
+	return tostring(heldValue):match("%S") ~= nil
+end
+
+-- AIM RAY DISTANCE
+
+local function getAimRayDistance(barrel, targetPosition)
+	local origin = barrel.Position
+	local direction = barrel.CFrame.LookVector
+
+	local offset = targetPosition - origin
+	local projection = offset:Dot(direction)
+
+	if projection <= 0 then
+		return math.huge
+	end
+
+	local closestPoint = origin + direction * projection
+
+	return (targetPosition - closestPoint).Magnitude
+end
+
+-- LINE OF SIGHT
+
+local function hasLineOfSight(barrel, weapon, targetPosition)
+	if not barrel or not barrel.Parent then
+		return false
+	end
+
+	local exclusions = {weapon}
+
+	local character = getMyCharacter()
+
+	if character then
+		table.insert(exclusions, character)
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = exclusions
+	params.IgnoreWater = true
+
+	local origin = barrel.Position
+	local direction = targetPosition - origin
+
+	if direction.Magnitude <= 0.01 then
+		return true
+	end
+
+	return workspace:Raycast(origin, direction, params) == nil
+end
+
+-- CREATE GLARE
+
+local function createGlare(barrel)
+	local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "WeaponBarrelGlare"
+	billboard.Adornee = barrel
+	billboard.AlwaysOnTop = false
+	billboard.LightInfluence = 0
+	billboard.MaxDistance = 0
+	billboard.Size = UDim2.fromOffset(BASE_SIZE, BASE_SIZE)
+	billboard.Parent = playerGui
+
+	local outerGlow = Instance.new("ImageLabel")
+	outerGlow.Name = "OuterGlow"
+	outerGlow.BackgroundTransparency = 1
+	outerGlow.AnchorPoint = Vector2.new(0.5, 0.5)
+	outerGlow.Position = UDim2.fromScale(0.5, 0.5)
+	outerGlow.Size = UDim2.fromScale(1, 1)
+	outerGlow.Image = GLARE_IMAGE
+	outerGlow.ImageColor3 = GLOW_ORANGE
+	outerGlow.ImageTransparency = 1
+	outerGlow.Parent = billboard
+
+	local mainGlare = Instance.new("ImageLabel")
+	mainGlare.Name = "MainGlare"
+	mainGlare.BackgroundTransparency = 1
+	mainGlare.AnchorPoint = Vector2.new(0.5, 0.5)
+	mainGlare.Position = UDim2.fromScale(0.5, 0.5)
+	mainGlare.Size = UDim2.fromScale(0.72, 0.72)
+	mainGlare.Image = GLARE_IMAGE
+	mainGlare.ImageColor3 = ORANGE_COLOR
+	mainGlare.ImageTransparency = 1
+	mainGlare.Parent = billboard
+
+	return billboard, mainGlare, outerGlow
+end
+
+-- UPDATE GLARE
+
+local function updateGlare(data, dt, radiusDistance, visible, playerDistance)
+	local targetIntensity = 0
+
+	if visible and radiusDistance <= GLARE_RADIUS then
+		targetIntensity = 1 - math.clamp(
+			radiusDistance / GLARE_RADIUS,
+			0,
+			1
+		)
+
+		-- Keep the glare at normal strength beyond 25 studs, then
+		-- smoothly fade it out until it is completely hidden at 15 studs.
+		local nearFade = math.clamp(
+			(playerDistance - NEAR_FADE_END_DISTANCE)
+				/ (NEAR_FADE_START_DISTANCE - NEAR_FADE_END_DISTANCE),
+			0,
+			1
+		)
+		targetIntensity *= nearFade
+	end
+
+	data.TargetIntensity = targetIntensity
+
+	local speed = targetIntensity > data.Intensity
+		and FADE_IN_SPEED
+		or FADE_OUT_SPEED
+
+	local alpha = 1 - math.exp(-speed * dt)
+
+	data.Intensity += (
+		targetIntensity - data.Intensity
+	) * alpha
+
+	local intensity = math.clamp(data.Intensity, 0, 1)
+
+	local whiteFactor = math.clamp(
+		(intensity - 0.05) / 0.55,
+		0,
+		1
+	)
+
+	data.MainGlare.ImageColor3 = ORANGE_COLOR:Lerp(
+		WHITE_COLOR,
+		whiteFactor
+	)
+
+	data.OuterGlow.ImageColor3 = GLOW_ORANGE:Lerp(
+		GLOW_WHITE,
+		whiteFactor
+	)
+
+	local transparency = 1 - intensity * (
+		1 - MIN_TRANSPARENCY
+	)
+
+	data.MainGlare.ImageTransparency = transparency
+
+	data.OuterGlow.ImageTransparency = math.clamp(
+		transparency + 0.12,
+		0,
+		1
+	)
+
+	local size = BASE_SIZE + (
+		MAX_SIZE - BASE_SIZE
+	) * intensity
+
+	data.Gui.Size = UDim2.fromOffset(size, size)
+end
+
+-- REGISTER SVD / M82 BARRELS FOR GLARE ONLY (NO TRACKING LASER)
+
+local function registerWeaponBarrel(weapon)
+	if not weapon or not SUPPORTED_WEAPONS[weapon.Name] then
+		return
+	end
+
+	if weapon.Parent ~= Items then
+		return
+	end
+
+	local parts = weapon:FindFirstChild("Parts")
+	if not parts then
+		return
+	end
+
+	local barrel = parts:FindFirstChild("Barrel")
+	if not isValidWeaponBarrel(barrel) then
+		return
+	end
+
+	if trackedBarrels[barrel] then
+		return
+	end
+
+	local gui, mainGlare, outerGlow = createGlare(barrel)
+
+	trackedBarrels[barrel] = {
+		SightEnd = barrel, -- Source part used by the shared glare updater.
+		Scope = weapon,    -- Used as the raycast exclusion model.
+		Gui = gui,
+		MainGlare = mainGlare,
+		OuterGlow = outerGlow,
+		Intensity = 0,
+		TargetIntensity = 0
+	}
+end
+
+local function scanWeaponBarrels()
+	for _, weapon in ipairs(Items:GetChildren()) do
+		if SUPPORTED_WEAPONS[weapon.Name] then
+			registerWeaponBarrel(weapon)
+		end
+	end
+end
+
+-- CLEANUP REMOVED / REPLACED WEAPON BARRELS
+
+local function cleanupRemovedBarrels()
+	for barrel, data in pairs(trackedBarrels) do
+		if not isValidWeaponBarrel(barrel) then
+			if data.Gui then
+				data.Gui:Destroy()
+			end
+			trackedBarrels[barrel] = nil
+		end
+	end
+end
+
+-- MAIN LOOP
+
+local function StartBarrelGlare()
+	scanWeaponBarrels()
+
+	local scanTimer = 0
+	local updateTimer = 0
+
+	while running do
+		local dt = RunService.Heartbeat:Wait()
+
+		scanTimer += dt
+		updateTimer += dt
+
+		if scanTimer >= RESCAN_INTERVAL then
+			scanTimer = 0
+			scanWeaponBarrels()
+			cleanupRemovedBarrels()
+		end
+
+		if updateTimer >= CHECK_INTERVAL then
+			local updateDt = updateTimer
+			updateTimer = 0
+
+			local root = getMyRoot()
+			local targetPosition = root and root.Position
+
+			for _, data in pairs(trackedBarrels) do
+				local barrel = data.SightEnd
+				if isValidWeaponBarrel(barrel) then
+					local radiusDistance = math.huge
+					local playerDistance = math.huge
+					local visible = false
+
+					-- Only show glare while Grip's Held attribute is non-empty.
+					-- When Held becomes empty or is removed, the existing fade-out
+					-- smoothly hides the glare. A new value re-enables it.
+					local held = hasNonEmptyHeldAttribute(data.Scope)
+
+					if held and targetPosition then
+						playerDistance = (targetPosition - barrel.Position).Magnitude
+						radiusDistance = getAimRayDistance(barrel, targetPosition)
+						if radiusDistance <= GLARE_RADIUS then
+							visible = hasLineOfSight(barrel, data.Scope, targetPosition)
+						end
+					end
+
+					updateGlare(data, updateDt, radiusDistance, visible, playerDistance)
+				end
+			end
+		end
+	end
+end
+
+-- STOP / CLEANUP
+
+local function StopBarrelGlare()
+	if not running then
+		return
+	end
+
+	running = false
+
+	for barrel, data in pairs(trackedBarrels) do
+		if data.Gui then
+			data.Gui:Destroy()
+		end
+		trackedBarrels[barrel] = nil
+	end
+end
+
+if script and typeof(script) == "Instance" then
+	script.Destroying:Connect(StopBarrelGlare)
+end
+
+-- DETECT NEW SUPPORTED WEAPONS / LATE BARREL INSERTION
+
+Items.ChildAdded:Connect(function(child)
+	task.defer(function()
+		if running and child.Parent == Items and SUPPORTED_WEAPONS[child.Name] then
+			registerWeaponBarrel(child)
+		end
+	end)
+end)
+
+Items.DescendantAdded:Connect(function(descendant)
+	if descendant.Name ~= "Barrel" and descendant.Name ~= "Parts" then
+		return
+	end
+
+	task.defer(function()
+		if not running then
+			return
+		end
+
+		local parts = descendant.Name == "Parts" and descendant or descendant.Parent
+		local weapon = parts and parts.Parent
+		if weapon and SUPPORTED_WEAPONS[weapon.Name] then
+			registerWeaponBarrel(weapon)
+		end
+	end)
+end)
+
+-- START
+StartBarrelGlare()
